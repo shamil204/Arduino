@@ -1,5 +1,5 @@
-// PLAYER POD v4  -  flash this to BOTH pods (change PLAYER_ID to 2 on the second one)
-// Works only with the v4 hub.
+// PLAYER POD v6  -  flash this to BOTH pods (change PLAYER_ID to 2 on the second one)
+// Works only with the v6 hub.
 #include <esp_now.h>
 #include <WiFi.h>
 #include <esp_wifi.h>
@@ -16,7 +16,7 @@ const uint8_t buttonPins[NUM_BTN] = {18, 19, 21, 22};  // button between this pi
 const uint8_t ledPins[NUM_BTN]    = {25, 26, 27, 32};  // pin -> 220 ohm -> LED -> GND
 
 // Messages from the hub
-enum { CMD_MOLE = 1, CMD_CLEAR = 2, CMD_FLASH = 3, CMD_CHASE = 5, CMD_LISTEN = 6, CMD_LAMPS = 7 };
+enum { CMD_MOLE = 1, CMD_CLEAR = 2, CMD_FLASH = 3, CMD_CHASE = 5, CMD_LISTEN = 6, CMD_LAMPS = 7, CMD_OFF = 8 };
 struct __attribute__((packed)) CommandPacket {
   uint8_t type;
   uint8_t id;
@@ -28,7 +28,7 @@ struct __attribute__((packed)) CommandPacket {
 // Messages to the hub
 enum { MSG_HELLO = 0, MSG_PRESS = 1, MSG_HIT = 2 };
 struct __attribute__((packed)) PodPacket {
-  uint8_t version;    // 4
+  uint8_t version;    // 6
   uint8_t type;
   uint8_t player;
   uint8_t id;
@@ -41,12 +41,15 @@ struct __attribute__((packed)) PodPacket {
 CommandPacket cmdQ[16];
 volatile uint8_t cHead = 0, cTail = 0;
 
+// One per button, because several moles can be up at once
+struct Lamp { bool on, bomb; uint8_t id; uint16_t stay; unsigned long litMs, litUs; };
+Lamp lamps[NUM_BTN] = {};
+
 enum Mode { IDLE, MOLE, FLASH, LISTEN, CHASE };
 Mode mode = IDLE;
-uint8_t lampMask = 0, curId = 0, curTarget = 0, seqNo = 0;
-bool curBomb = false;
+uint8_t lampMask = 0, curId = 0, seqNo = 0;
 uint16_t curTimeout = 0;
-unsigned long litMs = 0, litUs = 0, lastHello = 0;
+unsigned long litMs = 0, lastHello = 0;
 unsigned long echoUntil = 0;
 uint8_t echoBtn = 0;
 
@@ -60,8 +63,10 @@ void showMask(uint8_t m) {
   for (int i = 0; i < NUM_BTN; i++) digitalWrite(ledPins[i], (m >> i) & 1 ? HIGH : LOW);
 }
 
+void lampsOff() { for (int i = 0; i < NUM_BTN; i++) lamps[i].on = false; }
+
 void sendPacket(uint8_t type, uint8_t btn, uint32_t rt) {
-  PodPacket p = {4, type, PLAYER_ID, curId, btn, seqNo, rt};
+  PodPacket p = {6, type, PLAYER_ID, curId, btn, seqNo, rt};
   esp_now_send(hubAddress, (uint8_t *)&p, sizeof(p));
   if (type != MSG_HELLO) esp_now_send(hubAddress, (uint8_t *)&p, sizeof(p));  // a copy, in case one is lost
 }
@@ -77,10 +82,13 @@ void onRecv(const esp_now_recv_info_t *info, const uint8_t *data, int len) {
 void handleCommand(const CommandPacket &c) {
   switch (c.type) {
     case CMD_MOLE:
-      mode = MOLE; curId = c.id; curTarget = c.target; curBomb = c.bomb; curTimeout = c.timeoutMs;
-      showMask(1 << curTarget);
-      litUs = micros();              // the reaction clock starts here, when this lamp turns on
-      litMs = millis();
+      if (c.target >= NUM_BTN) break;
+      if (mode != MOLE) { lampsOff(); showMask(0); mode = MOLE; }
+      digitalWrite(ledPins[c.target], HIGH);
+      lamps[c.target] = {true, c.bomb != 0, c.id, c.timeoutMs, millis(), micros()};   // the reaction clock starts here
+      break;
+    case CMD_OFF:
+      if (mode == MOLE && c.target < NUM_BTN && lamps[c.target].id == c.id) lamps[c.target].on = false;
       break;
     case CMD_FLASH:
       mode = FLASH; curTimeout = c.timeoutMs; litMs = millis();
@@ -96,9 +104,13 @@ void handleCommand(const CommandPacket &c) {
 void onPress(uint8_t i) {
   seqNo++;
   if (mode == MOLE) {
-    long us = (long)(firstTouchUs[i] - litUs);
-    if (us < 0) return;              // already pressed before the lamp came on
-    mode = IDLE; lampMask = 0; showMask(0);
+    long us = 0;
+    curId = 0;                       // 0 = pressed an empty hole
+    if (lamps[i].on) {
+      us = (long)(firstTouchUs[i] - lamps[i].litUs);
+      if (us < 0) return;            // already pressed before the lamp came on
+      curId = lamps[i].id;
+    }
     sendPacket(MSG_HIT, i, us / 1000);
     return;
   }
@@ -148,8 +160,12 @@ void loop() {
 
   // Lamps. Everything stays under 3 flashes a second, for people with photosensitive epilepsy.
   if (mode == MOLE) {
-    if (curBomb) showMask((now - litMs) % 340 < 80 ? 1 << curTarget : 0);         // short blips = bomb
-    if (now - litMs >= curTimeout) { mode = IDLE; lampMask = 0; showMask(0); }
+    uint8_t m = 0;
+    for (int i = 0; i < NUM_BTN; i++) {
+      if (lamps[i].on && now - lamps[i].litMs >= lamps[i].stay) lamps[i].on = false;
+      if (lamps[i].on && (!lamps[i].bomb || (now - lamps[i].litMs) % 340 < 80)) m |= 1 << i;   // short blips = bomb
+    }
+    showMask(m);
   } else if (mode == FLASH) {
     if (now - litMs >= curTimeout) { mode = IDLE; lampMask = 0; showMask(0); }
   } else if (mode == LISTEN) {

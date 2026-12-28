@@ -1,98 +1,122 @@
+// PLAYER POD v4  -  flash this to BOTH pods (change PLAYER_ID to 2 on the second one)
+// Works only with the v4 hub.
 #include <esp_now.h>
 #include <WiFi.h>
 #include <esp_wifi.h>
 
 #define WIFI_CHANNEL 6
-#define PLAYER_ID 2  // CHANGE TO 2 FOR POD 2
+#define PLAYER_ID 1  // CHANGE TO 2 FOR POD 2
+#define NUM_BTN 4
 
+// The hub's address. The hub prints it in Serial Monitor when it starts.
 uint8_t hubAddress[] = {0xF4, 0x65, 0x0B, 0x58, 0x49, 0x9C};
 
-const uint8_t buttonPins[5] = {18, 19, 21, 22, 23};
-const uint8_t ledPins[5]    = {25, 26, 27, 32, 33};
+//                             1:ORANGE 2:BLUE 3:RED 4:GREEN
+const uint8_t buttonPins[NUM_BTN] = {18, 19, 21, 22};  // button between this pin and GND
+const uint8_t ledPins[NUM_BTN]    = {25, 26, 27, 32};  // pin -> 220 ohm -> LED -> GND
 
+// Messages from the hub
+enum { CMD_MOLE = 1, CMD_CLEAR = 2, CMD_FLASH = 3, CMD_CHASE = 5, CMD_LISTEN = 6, CMD_LAMPS = 7 };
 struct __attribute__((packed)) CommandPacket {
-  uint8_t msgType;      // 1: SPAWN_MOLE, 2: CLEAR_ALL, 4: KEEPALIVE, 5: VICTORY_CHASE
-  uint8_t moleId;
-  uint8_t targetButton; // 0 to 4
-  uint8_t colorCode;    // 0: green, 1: blue, 2: yellow, 3: red (BOMB)
+  uint8_t type;
+  uint8_t id;
+  uint8_t target;     // button 0-3, or a set of lamps for CMD_LAMPS
+  uint8_t bomb;
   uint16_t timeoutMs;
 };
 
-struct __attribute__((packed)) ResultPacket {
+// Messages to the hub
+enum { MSG_HELLO = 0, MSG_PRESS = 1, MSG_HIT = 2 };
+struct __attribute__((packed)) PodPacket {
+  uint8_t version;    // 4
+  uint8_t type;
   uint8_t player;
-  uint8_t moleId;       // 0 = idle/menu press (buttonPressed carries 0..4!)
-  uint8_t buttonPressed;
-  bool isCorrect;
+  uint8_t id;
+  uint8_t button;
+  uint8_t seq;        // goes up by one for every press, so the hub can ignore copies
   uint32_t reactionMs;
 };
 
-ResultPacket myResult;
+// Commands are queued by the radio and handled in loop()
+CommandPacket cmdQ[16];
+volatile uint8_t cHead = 0, cTail = 0;
 
-volatile bool moleActive = false;
-volatile bool isReadyLatched = false;
-volatile bool victoryChase = false;
-volatile uint8_t currentMoleId = 0;
-volatile uint8_t currentTarget = 0;
-volatile uint8_t currentColor = 0;
-volatile unsigned long ledTurnOnTime = 0;
-volatile unsigned long litMillis = 0;
-volatile uint16_t activeTimeout = 1200;
+enum Mode { IDLE, MOLE, FLASH, LISTEN, CHASE };
+Mode mode = IDLE;
+uint8_t lampMask = 0, curId = 0, curTarget = 0, seqNo = 0;
+bool curBomb = false;
+uint16_t curTimeout = 0;
+unsigned long litMs = 0, litUs = 0, lastHello = 0;
+unsigned long echoUntil = 0;
+uint8_t echoBtn = 0;
 
-bool stableBtn[5] = {false, false, false, false, false};
-bool lastRawBtn[5] = {false, false, false, false, false};
-unsigned long lastDebounceTime[5] = {0, 0, 0, 0, 0};
-unsigned long lastIdleSend = 0;
-const unsigned long DEBOUNCE_MS = 18;
+bool stableDown[NUM_BTN] = {false}, lastRaw[NUM_BTN] = {false};
+unsigned long rawChangedMs[NUM_BTN] = {0};
+unsigned long firstTouchUs[NUM_BTN] = {0};
+bool touched[NUM_BTN] = {false};
+const unsigned long DEBOUNCE_MS = 15;
 
-void setAllLeds(bool on) {
-  for (int i = 0; i < 5; i++) digitalWrite(ledPins[i], on ? HIGH : LOW);
+void showMask(uint8_t m) {
+  for (int i = 0; i < NUM_BTN; i++) digitalWrite(ledPins[i], (m >> i) & 1 ? HIGH : LOW);
 }
 
-void setTargetLed(uint8_t idx, bool on) {
-  for (int i = 0; i < 5; i++) digitalWrite(ledPins[i], (i == idx && on) ? HIGH : LOW);
+void sendPacket(uint8_t type, uint8_t btn, uint32_t rt) {
+  PodPacket p = {4, type, PLAYER_ID, curId, btn, seqNo, rt};
+  esp_now_send(hubAddress, (uint8_t *)&p, sizeof(p));
+  if (type != MSG_HELLO) esp_now_send(hubAddress, (uint8_t *)&p, sizeof(p));  // a copy, in case one is lost
 }
 
-void sendMenuPress(uint8_t btnIdx) {
-  myResult = {PLAYER_ID, 0, btnIdx, false, 0};
-  esp_now_send(hubAddress, (uint8_t *)&myResult, sizeof(myResult));
-  esp_now_send(hubAddress, (uint8_t *)&myResult, sizeof(myResult));
-}
-
-void OnDataRecv(const esp_now_recv_info_t *info, const uint8_t *incomingData, int len) {
+void onRecv(const esp_now_recv_info_t *info, const uint8_t *data, int len) {
   if (len != sizeof(CommandPacket)) return;
-  CommandPacket cmd;
-  memcpy(&cmd, incomingData, sizeof(CommandPacket));
+  uint8_t next = (cHead + 1) % 16;
+  if (next == cTail) return;
+  memcpy(&cmdQ[cHead], data, sizeof(CommandPacket));
+  cHead = next;
+}
 
-  if (cmd.msgType == 1) { // SPAWN_MOLE
-    isReadyLatched = false;
-    victoryChase = false;
-    currentMoleId = cmd.moleId;
-    currentTarget = cmd.targetButton;
-    currentColor = cmd.colorCode;
-    activeTimeout = cmd.timeoutMs;
-    setTargetLed(currentTarget, true);
-    ledTurnOnTime = micros();
-    litMillis = millis();
-    moleActive = true;
-  } else if (cmd.msgType == 2) { // CLEAR_ALL
-    moleActive = false;
-    isReadyLatched = false;
-    victoryChase = false;
-    setAllLeds(false);
-  } else if (cmd.msgType == 5) { // VICTORY_CHASE
-    moleActive = false;
-    isReadyLatched = false;
-    victoryChase = true;
+void handleCommand(const CommandPacket &c) {
+  switch (c.type) {
+    case CMD_MOLE:
+      mode = MOLE; curId = c.id; curTarget = c.target; curBomb = c.bomb; curTimeout = c.timeoutMs;
+      showMask(1 << curTarget);
+      litUs = micros();              // the reaction clock starts here, when this lamp turns on
+      litMs = millis();
+      break;
+    case CMD_FLASH:
+      mode = FLASH; curTimeout = c.timeoutMs; litMs = millis();
+      showMask(1 << c.target);
+      break;
+    case CMD_LISTEN: mode = LISTEN; curId = c.id; echoUntil = 0; showMask(0); break;
+    case CMD_CHASE:  mode = CHASE; break;
+    case CMD_LAMPS:  mode = IDLE; lampMask = c.target; showMask(lampMask); break;
+    case CMD_CLEAR:  mode = IDLE; lampMask = 0; showMask(0); break;
   }
+}
+
+void onPress(uint8_t i) {
+  seqNo++;
+  if (mode == MOLE) {
+    long us = (long)(firstTouchUs[i] - litUs);
+    if (us < 0) return;              // already pressed before the lamp came on
+    mode = IDLE; lampMask = 0; showMask(0);
+    sendPacket(MSG_HIT, i, us / 1000);
+    return;
+  }
+  if (mode == LISTEN) {              // Memory: light the button that was pressed
+    echoBtn = i; echoUntil = millis() + 160; showMask(1 << i);
+  }
+  sendPacket(MSG_PRESS, i, 0);
 }
 
 void setup() {
   Serial.begin(115200);
-  for (int i = 0; i < 5; i++) {
+  for (int i = 0; i < NUM_BTN; i++) {
     pinMode(buttonPins[i], INPUT_PULLUP);
     pinMode(ledPins[i], OUTPUT);
-    digitalWrite(ledPins[i], LOW);
   }
+  // Start-up check: lamps light in order, orange to green
+  for (int i = 0; i < NUM_BTN; i++) { showMask(1 << i); delay(250); }
+  showMask(0);
 
   WiFi.mode(WIFI_STA);
   WiFi.disconnect();
@@ -100,75 +124,54 @@ void setup() {
   esp_wifi_set_promiscuous(true);
   esp_wifi_set_channel(WIFI_CHANNEL, WIFI_SECOND_CHAN_NONE);
   esp_wifi_set_promiscuous(false);
+  Serial.print("Pod address: ");
+  Serial.println(WiFi.macAddress());
 
-  if (esp_now_init() != ESP_OK) return;
-  esp_now_register_recv_cb(OnDataRecv);
-
-  esp_now_peer_info_t peerInfo = {};
-  memcpy(peerInfo.peer_addr, hubAddress, 6);
-  peerInfo.channel = WIFI_CHANNEL;
-  peerInfo.encrypt = false;
-  esp_now_add_peer(&peerInfo);
-
-  setAllLeds(true);
-  delay(200);
-  setAllLeds(false);
+  if (esp_now_init() != ESP_OK) { Serial.println("ESP-NOW failed"); return; }
+  esp_now_register_recv_cb(onRecv);
+  esp_now_peer_info_t peer = {};
+  memcpy(peer.peer_addr, hubAddress, 6);
+  peer.channel = WIFI_CHANNEL;
+  peer.encrypt = false;
+  esp_now_add_peer(&peer);
 }
 
 void loop() {
+  while (cTail != cHead) {
+    CommandPacket c = cmdQ[cTail];
+    cTail = (cTail + 1) % 16;
+    handleCommand(c);
+  }
   unsigned long now = millis();
 
-  // Winner LED light show!
-  if (victoryChase) {
-    uint8_t step = (now / 75) % 8;
-    const uint8_t seq[8] = {0, 1, 2, 3, 4, 3, 2, 1};
-    setTargetLed(seq[step], true);
-  } else if (moleActive && currentColor == 3) {
-    // Under 3 flashes a second: faster flashing can trigger seizures in people with photosensitive epilepsy
-    // Short blip, then dark: a bomb looks different from a steady light almost at once
-    bool blinkOn = ((now - litMillis) % 340) < 80;
-    setTargetLed(currentTarget, blinkOn);
+  if (now - lastHello >= 1000) { lastHello = now; sendPacket(MSG_HELLO, 0, 0); }  // tells the TV this pod is on
+
+  // Lamps. Everything stays under 3 flashes a second, for people with photosensitive epilepsy.
+  if (mode == MOLE) {
+    if (curBomb) showMask((now - litMs) % 340 < 80 ? 1 << curTarget : 0);         // short blips = bomb
+    if (now - litMs >= curTimeout) { mode = IDLE; lampMask = 0; showMask(0); }
+  } else if (mode == FLASH) {
+    if (now - litMs >= curTimeout) { mode = IDLE; lampMask = 0; showMask(0); }
+  } else if (mode == LISTEN) {
+    if (echoUntil && now >= echoUntil) { echoUntil = 0; showMask(0); }
+  } else if (mode == CHASE) {
+    const uint8_t seq[6] = {0, 1, 2, 3, 2, 1};
+    showMask(1 << seq[(now / 130) % 6]);
   }
 
-  for (int i = 0; i < 5; i++) {
-    bool rawDown = (digitalRead(buttonPins[i]) == LOW);
-    if (rawDown != lastRawBtn[i]) {
-      lastDebounceTime[i] = now;
-      lastRawBtn[i] = rawDown;
+  for (int i = 0; i < NUM_BTN; i++) {
+    bool raw = digitalRead(buttonPins[i]) == LOW;
+    if (raw != lastRaw[i]) {
+      lastRaw[i] = raw;
+      rawChangedMs[i] = now;
+      if (raw && !stableDown[i] && !touched[i]) { touched[i] = true; firstTouchUs[i] = micros(); }
     }
-
-    if ((now - lastDebounceTime[i]) >= DEBOUNCE_MS && rawDown != stableBtn[i]) {
-      stableBtn[i] = rawDown;
-
-      if (stableBtn[i]) {
-        if (!moleActive) {
-          if (now - lastIdleSend >= 110) {
-            lastIdleSend = now;
-            sendMenuPress((uint8_t)i);
-          }
-        } else {
-          unsigned long pressTime = micros();
-          moleActive = false;
-          setAllLeds(false);
-
-          myResult = {
-            PLAYER_ID,
-            currentMoleId,
-            (uint8_t)i,
-            (i == currentTarget),
-            (uint32_t)((pressTime - ledTurnOnTime) / 1000)
-          };
-          // Sent twice in case one message is lost; the hub ignores the copy
-          esp_now_send(hubAddress, (uint8_t *)&myResult, sizeof(myResult));
-          esp_now_send(hubAddress, (uint8_t *)&myResult, sizeof(myResult));
-          return;
-        }
+    if (now - rawChangedMs[i] >= DEBOUNCE_MS) {
+      if (!raw) touched[i] = false;
+      if (raw != stableDown[i]) {
+        stableDown[i] = raw;
+        if (raw) onPress(i);
       }
     }
-  }
-
-  if (moleActive && (now - litMillis >= activeTimeout)) {
-    moleActive = false;
-    setAllLeds(false);
   }
 }
